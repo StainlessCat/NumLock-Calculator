@@ -1,0 +1,14 @@
+#include <windows.h>
+
+// Главная иконка приложения и трея
+101 ICON "app.ico"
+
+// Встроенные шрифты (JetBrains Mono + Plus Jakarta Sans)
+201 RCDATA "fonts/JetBrainsMono-Regular.ttf"
+202 RCDATA "fonts/JetBrainsMono-Medium.ttf"
+203 RCDATA "fonts/JetBrainsMono-SemiBold.ttf"
+204 RCDATA "fonts/PlusJakartaSans-Medium.ttf"
+205 RCDATA "fonts/PlusJakartaSans-SemiBold.ttf"
+
+// Встраиваем app.manifest внутрь exe (ID=1, RT_MANIFEST=24)
+1 24 "app.manifest"
