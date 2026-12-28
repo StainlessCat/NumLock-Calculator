@@ -1,0 +1,6 @@
+{
+  "name": "NumLock Calculator",
+  "description": "Интерактивный прототип и портативный C++20 Win32 проект современного инженерного калькулятора с вызовом по NumLock, живым предпросмотром, подсветкой скобок и памятью Ans.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
