@@ -1,0 +1,57 @@
+name: Release NumLock Calculator
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (MSVC x64)
+        shell: pwsh
+        run: |
+          cmake -S NumLockCalc -B NumLockCalc/build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          cmake --build NumLockCalc/build --config Release
+
+      - name: Prepare release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item "NumLockCalc/build/Release/NumLockCalc.exe" "release-assets/NumLockCalc.exe"
+          $hash = (Get-FileHash "release-assets/NumLockCalc.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  NumLockCalc.exe" | Out-File -Encoding ascii "release-assets/NumLockCalc.exe.sha256"
+          Get-Item "release-assets/*"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "NumLock Calculator ${{ github.ref_name }}"
+          body: |
+            ## NumLock Calculator ${{ github.ref_name }} (Windows x64 Portable)
+
+            Нативный инженерный калькулятор на **C++20 / Win32 / GDI+** без внешних зависимостей — один портативный `.exe`.
+
+            ### Основные возможности
+            - **Вызов и скрытие по глобальному хоткею** с возвратом фокуса в прошлое окно: `NumLock` (`Shift+NumLock` — штатно), `ScrollLock`, `Pause`, `Ctrl+Alt+Space`, `F9` (выбирается в меню).
+            - **Честная десятичная арифметика (`Decimal`)** для `+ - * / %` и памяти `ans` (`0.1 + 0.2 = 0.3`, `0.1 + 0.2 - 0.3 = 0`) с автоматическим переходом на `double` для инженерных функций.
+            - **Умный десятичный разделитель**: `.` и `,` работают одинаково в любой раскладке, аргументы функций разделяются `;`.
+            - **Режимы окна**: Компактный, Обычный, Инженерный + панель истории (навигация `↑ / ↓`), закрепление поверх окон (`Pin`), светлая / тёмная / системная тема.
+            - **Эргономика**: автозакрытие и подсветка парных скобок, продолжение от `ans` после `Enter`, тонкий разделитель разрядов на экране, копирование чистым числом (с точкой или запятой `,` для Excel/1С).
+            - **Per-Monitor DPI v2**, встроенные шрифты `Plus Jakarta Sans` + `JetBrains Mono`, иконка трея, портативный `NumLockCalc.ini`, автозапуск `--tray`.
+          files: |
+            release-assets/NumLockCalc.exe
+            release-assets/NumLockCalc.exe.sha256
