@@ -81,6 +81,7 @@ enum MenuCmd {
     IDM_TOGGLE_HISTORY,
     IDM_COPY_ON_ENTER,
     IDM_COPY_WITH_COMMA,
+    IDM_KEEP_NUMLOCK_ON,
     IDM_AUTOSTART,
     IDM_EXIT
 };
@@ -196,6 +197,68 @@ struct KeypadButton {
     bool           isAns;
 };
 
+template <typename HandleT>
+class UniqueGdi {
+public:
+    UniqueGdi() = default;
+    explicit UniqueGdi(HandleT h) : h_(h) {}
+    ~UniqueGdi() { reset(); }
+    UniqueGdi(const UniqueGdi&) = delete;
+    UniqueGdi& operator=(const UniqueGdi&) = delete;
+    void reset(HandleT h = nullptr) {
+        if (h_) DeleteObject(h_);
+        h_ = h;
+    }
+    HandleT get() const { return h_; }
+    operator HandleT() const { return h_; }
+private:
+    HandleT h_ = nullptr;
+};
+
+class ScopedMemDc {
+public:
+    ScopedMemDc(HDC target, int w, int h) : w_(w), h_(h) {
+        if (w <= 0 || h <= 0) return;
+        dc_ = CreateCompatibleDC(target);
+        if (!dc_) return;
+        bmp_ = CreateCompatibleBitmap(target, w, h);
+        if (!bmp_) {
+            DeleteDC(dc_);
+            dc_ = nullptr;
+            return;
+        }
+        oldBmp_ = SelectObject(dc_, bmp_);
+    }
+    ~ScopedMemDc() {
+        if (dc_) {
+            if (oldFont_) SelectObject(dc_, oldFont_);
+            if (oldBmp_)  SelectObject(dc_, oldBmp_);
+            DeleteDC(dc_);
+        }
+        if (bmp_) DeleteObject(bmp_);
+    }
+    ScopedMemDc(const ScopedMemDc&) = delete;
+    ScopedMemDc& operator=(const ScopedMemDc&) = delete;
+
+    bool valid() const { return dc_ != nullptr; }
+    HDC  dc()    const { return dc_; }
+    void selectFont(HFONT font) {
+        if (!dc_ || !font) return;
+        HGDIOBJ prev = SelectObject(dc_, font);
+        if (!oldFont_) oldFont_ = prev;
+    }
+    void blitTo(HDC target, int x, int y) const {
+        if (dc_) BitBlt(target, x, y, w_, h_, dc_, 0, 0, SRCCOPY);
+    }
+private:
+    HDC     dc_      = nullptr;
+    HBITMAP bmp_     = nullptr;
+    HGDIOBJ oldBmp_  = nullptr;
+    HGDIOBJ oldFont_ = nullptr;
+    int     w_       = 0;
+    int     h_       = 0;
+};
+
 struct AppState {
     HWND hwndMain = nullptr, hwndTitle = nullptr;
     HWND hwndBtnMenu = nullptr, hwndBtnPin = nullptr, hwndBtnMin = nullptr, hwndBtnHide = nullptr;
@@ -211,23 +274,34 @@ struct AppState {
     calc::CalcEngine          engine;
     sys::Settings             settings;
 
-    bool        darkMode          = false;
-    ThemeColors theme             = GetTheme(false);
-    HBRUSH      bgBrush           = nullptr;
-    HBRUSH      titleBrush        = nullptr;
-    HBRUSH      surfaceBrush      = nullptr;
-    HBRUSH      historyBrush      = nullptr;
-    HFONT       fontUi            = nullptr;
-    HFONT       fontUiMedium      = nullptr;
-    HFONT       fontSmall         = nullptr;
-    HFONT       fontSci           = nullptr;
-    HFONT       fontAns           = nullptr;
-    HFONT       fontStd           = nullptr;
-    HFONT       fontInput         = nullptr;
-    HFONT       fontPreview       = nullptr;
-    HFONT       fontHistExpr      = nullptr;
-    HFONT       fontHistRes       = nullptr;
-    UINT        dpi               = 96;
+    bool             darkMode        = false;
+    ThemeColors      theme           = GetTheme(false);
+    UniqueGdi<HBRUSH> bgBrush;
+    UniqueGdi<HBRUSH> titleBrush;
+    UniqueGdi<HBRUSH> surfaceBrush;
+    UniqueGdi<HBRUSH> historyBrush;
+    UniqueGdi<HBRUSH> hoverPillBrush;
+    UniqueGdi<HPEN>   subtlePen;
+    UniqueGdi<HFONT>  fontUi;
+    UniqueGdi<HFONT>  fontUiMedium;
+    UniqueGdi<HFONT>  fontSmall;
+    UniqueGdi<HFONT>  fontSci;
+    UniqueGdi<HFONT>  fontAns;
+    UniqueGdi<HFONT>  fontStd;
+    UniqueGdi<HFONT>  fontInput;
+    UniqueGdi<HFONT>  fontPreview;
+    UniqueGdi<HFONT>  fontHistExpr;
+    UniqueGdi<HFONT>  fontHistRes;
+    UINT             dpi             = 96;
+
+    void releaseGdi() {
+        bgBrush.reset(); titleBrush.reset(); surfaceBrush.reset();
+        historyBrush.reset(); hoverPillBrush.reset(); subtlePen.reset();
+        fontUi.reset(); fontUiMedium.reset(); fontSmall.reset();
+        fontSci.reset(); fontAns.reset(); fontStd.reset();
+        fontInput.reset(); fontPreview.reset();
+        fontHistExpr.reset(); fontHistRes.reset();
+    }
 
     bool        reallyQuit        = false;
     bool        inHighlight       = false;
@@ -237,6 +311,7 @@ struct AppState {
     bool        inputFocused      = false;
     bool        titleMenuOpen     = false;
     bool        hasDwmRound       = false;
+    bool        isRichEdit        = false;
     ULONGLONG   menuClosedOnBtnMs = 0;
     std::vector<HANDLE> fontHandles;
 
@@ -356,7 +431,7 @@ BracketMatch FindMatchingBracket(const std::wstring& s, LONG caret) {
 }
 
 void HighlightMatchingBrackets() {
-    if (g_app.inHighlight || !g_app.hwndEdit) return;
+    if (g_app.inHighlight || !g_app.hwndEdit || !g_app.isRichEdit) return;
     g_app.inHighlight = true;
 
     const std::wstring text = GetEditText();
@@ -497,6 +572,7 @@ void OnCommit() {
 
     const auto res = g_app.engine.commit(expr);
     if (!res.ok()) {
+        if (res.status == calc::EvalStatus::Empty) return;
         g_app.previewStat = res.status;
         g_app.previewText = sys::Utf8ToWide(res.error);
         InvalidateRect(g_app.hwndPreview, nullptr, FALSE);
@@ -567,11 +643,6 @@ void UnloadEmbeddedFonts() {
 }
 
 void RecreateFonts() {
-    auto del = [](HFONT& f) { if (f) { DeleteObject(f); f = nullptr; } };
-    del(g_app.fontUi); del(g_app.fontUiMedium); del(g_app.fontSmall);
-    del(g_app.fontSci); del(g_app.fontAns); del(g_app.fontStd); del(g_app.fontInput);
-    del(g_app.fontPreview); del(g_app.fontHistExpr); del(g_app.fontHistRes);
-
     auto mk = [](int px, int weight, const wchar_t* face, DWORD pitch = DEFAULT_PITCH) {
         return CreateFontW(-Sx(px), 0, 0, 0, weight, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, pitch, face);
@@ -579,16 +650,16 @@ void RecreateFonts() {
 
     const bool hasCustom = !g_app.fontHandles.empty();
 
-    g_app.fontUi       = mk(12, hasCustom ? FW_NORMAL : FW_NORMAL,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI");
-    g_app.fontUiMedium = mk(12, hasCustom ? FW_NORMAL : FW_MEDIUM,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI");
-    g_app.fontSmall    = mk(11, hasCustom ? FW_NORMAL : FW_NORMAL,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI");
-    g_app.fontSci      = mk(12, hasCustom ? FW_NORMAL : FW_MEDIUM,   hasCustom ? L"JetBrains Mono Medium"      : L"Consolas", FIXED_PITCH);
-    g_app.fontAns      = mk(12, hasCustom ? FW_NORMAL : FW_SEMIBOLD, hasCustom ? L"JetBrains Mono SemiBold"    : L"Consolas", FIXED_PITCH);
-    g_app.fontStd      = mk(14, hasCustom ? FW_NORMAL : FW_MEDIUM,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI");
-    g_app.fontInput    = mk(19, FW_NORMAL,                           hasCustom ? L"JetBrains Mono"             : L"Consolas", FIXED_PITCH);
-    g_app.fontPreview  = mk(16, hasCustom ? FW_NORMAL : FW_SEMIBOLD, hasCustom ? L"JetBrains Mono SemiBold"    : L"Consolas", FIXED_PITCH);
-    g_app.fontHistExpr = mk(12, FW_NORMAL,                           hasCustom ? L"JetBrains Mono"             : L"Consolas", FIXED_PITCH);
-    g_app.fontHistRes  = mk(12, hasCustom ? FW_NORMAL : FW_SEMIBOLD, hasCustom ? L"JetBrains Mono SemiBold"    : L"Consolas", FIXED_PITCH);
+    g_app.fontUi.reset(mk(11, hasCustom ? FW_NORMAL : FW_NORMAL,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI"));
+    g_app.fontUiMedium.reset(mk(11, hasCustom ? FW_NORMAL : FW_MEDIUM,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI"));
+    g_app.fontSmall.reset(mk(10, hasCustom ? FW_NORMAL : FW_NORMAL,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI"));
+    g_app.fontSci.reset(mk(11, hasCustom ? FW_NORMAL : FW_MEDIUM,   hasCustom ? L"JetBrains Mono Medium"      : L"Consolas", FIXED_PITCH));
+    g_app.fontAns.reset(mk(11, hasCustom ? FW_NORMAL : FW_SEMIBOLD, hasCustom ? L"JetBrains Mono SemiBold"    : L"Consolas", FIXED_PITCH));
+    g_app.fontStd.reset(mk(12, hasCustom ? FW_NORMAL : FW_MEDIUM,   hasCustom ? L"Plus Jakarta Sans Medium"   : L"Segoe UI"));
+    g_app.fontInput.reset(mk(16, FW_NORMAL,                           hasCustom ? L"JetBrains Mono"             : L"Consolas", FIXED_PITCH));
+    g_app.fontPreview.reset(mk(13, hasCustom ? FW_NORMAL : FW_SEMIBOLD, hasCustom ? L"JetBrains Mono SemiBold"    : L"Consolas", FIXED_PITCH));
+    g_app.fontHistExpr.reset(mk(11, FW_NORMAL,                           hasCustom ? L"JetBrains Mono"             : L"Consolas", FIXED_PITCH));
+    g_app.fontHistRes.reset(mk(11, hasCustom ? FW_NORMAL : FW_SEMIBOLD, hasCustom ? L"JetBrains Mono SemiBold"    : L"Consolas", FIXED_PITCH));
 }
 
 void ApplyPinnedState() {
@@ -608,19 +679,17 @@ void ApplyTheme() {
 
     g_app.theme = GetTheme(g_app.darkMode);
 
-    auto delBrush = [](HBRUSH& b) { if (b) { DeleteObject(b); b = nullptr; } };
-    delBrush(g_app.bgBrush); delBrush(g_app.titleBrush);
-    delBrush(g_app.surfaceBrush); delBrush(g_app.historyBrush);
-
-    g_app.bgBrush      = CreateSolidBrush(g_app.theme.bg);
-    g_app.titleBrush   = CreateSolidBrush(g_app.theme.titleBg);
-    g_app.surfaceBrush = CreateSolidBrush(g_app.theme.surface);
-    g_app.historyBrush = CreateSolidBrush(g_app.theme.historyBg);
+    g_app.bgBrush.reset(CreateSolidBrush(g_app.theme.bg));
+    g_app.titleBrush.reset(CreateSolidBrush(g_app.theme.titleBg));
+    g_app.surfaceBrush.reset(CreateSolidBrush(g_app.theme.surface));
+    g_app.historyBrush.reset(CreateSolidBrush(g_app.theme.historyBg));
+    g_app.hoverPillBrush.reset(CreateSolidBrush(g_app.theme.hoverPill));
+    g_app.subtlePen.reset(CreatePen(PS_SOLID, 1, g_app.theme.subtleBorder));
 
     const BOOL dark = g_app.darkMode ? TRUE : FALSE;
     DwmSetWindowAttribute(g_app.hwndMain, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
-    if (g_app.hwndEdit) {
+    if (g_app.hwndEdit && g_app.isRichEdit) {
         SendMessageW(g_app.hwndEdit, EM_SETBKGNDCOLOR, 0, g_app.theme.surface);
         CHARFORMAT2W def{};
         def.cbSize = sizeof(def);
@@ -635,27 +704,27 @@ void ApplyTheme() {
 }
 
 void ApplyLayout() {
-    const int pad   = Sx(10);
-    const int gap   = Sx(6);
+    const int pad   = Sx(8);
+    const int gap   = Sx(5);
     const bool showStd = g_app.settings.viewMode >= 1;
     const bool showSci = g_app.settings.viewMode >= 2;
     const int cols  = showSci ? 7 : 4;
-    const int keyW  = showSci ? Sx(62) : Sx(72);
-    const int keyH  = showSci ? Sx(36) : Sx(40);
-    const int histH = Sx(128);
-    const int editCardH = Sx(44);
-    const int prevH = Sx(30);
+    const int keyW  = showSci ? Sx(50) : Sx(58);
+    const int keyH  = showSci ? Sx(29) : Sx(32);
+    const int histH = Sx(100);
+    const int editCardH = Sx(36);
+    const int prevH = Sx(24);
 
-    const int clientW = pad * 2 + (showStd ? (cols * keyW + (cols - 1) * gap) : Sx(328));
+    const int clientW = pad * 2 + (showStd ? (cols * keyW + (cols - 1) * gap) : Sx(262));
 
     // Titlebar
-    g_app.titleBarH = Sx(34);
-    const int tbBtnW = Sx(24), tbBtnH = Sx(22), tbY = (g_app.titleBarH - tbBtnH) / 2;
+    g_app.titleBarH = Sx(28);
+    const int tbBtnW = Sx(20), tbBtnH = Sx(18), tbY = (g_app.titleBarH - tbBtnH) / 2;
     const int tbGap  = Sx(2);
 
-    SendMessageW(g_app.hwndTitle, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.fontUiMedium), TRUE);
+    SendMessageW(g_app.hwndTitle, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.fontUiMedium.get()), TRUE);
     MoveWindow(g_app.hwndBtnMenu, pad - Sx(2), tbY, tbBtnW, tbBtnH, TRUE);
-    MoveWindow(g_app.hwndTitle,   pad + tbBtnW + Sx(4), tbY, Sx(145), tbBtnH, TRUE);
+    MoveWindow(g_app.hwndTitle,   pad + tbBtnW + Sx(3), tbY, Sx(130), tbBtnH, TRUE);
 
     int rx = clientW - pad + Sx(2);
     rx -= tbBtnW; MoveWindow(g_app.hwndBtnHide, rx, tbY, tbBtnW, tbBtnH, TRUE);
@@ -667,7 +736,7 @@ void ApplyLayout() {
     // Optional History Drawer ABOVE Input
     if (g_app.settings.showHistory) {
         g_app.historyCardRc = {pad, y, clientW - pad, y + histH};
-        SendMessageW(g_app.hwndHistory, LB_SETITEMHEIGHT, 0, Sx(28));
+        SendMessageW(g_app.hwndHistory, LB_SETITEMHEIGHT, 0, Sx(23));
         MoveWindow(g_app.hwndHistory,
                    g_app.historyCardRc.left + Sx(2),
                    g_app.historyCardRc.top + Sx(2),
@@ -675,7 +744,7 @@ void ApplyLayout() {
                    (g_app.historyCardRc.bottom - g_app.historyCardRc.top) - Sx(4),
                    TRUE);
         ShowWindow(g_app.hwndHistory, g_app.engine.history().empty() ? SW_HIDE : SW_SHOW);
-        y += histH + Sx(8);
+        y += histH + Sx(6);
     } else {
         g_app.historyCardRc = {};
         ShowWindow(g_app.hwndHistory, SW_HIDE);
@@ -683,16 +752,16 @@ void ApplyLayout() {
 
     // Rounded Input Container + inset borderless RichEdit
     g_app.inputCardRc = {pad, y, clientW - pad, y + editCardH};
-    const int editPadX = Sx(10);
-    const int editInnerH = Sx(26);
+    const int editPadX = Sx(8);
+    const int editInnerH = Sx(22);
     const int editTop = y + (editCardH - editInnerH) / 2 + Sx(1);
-    SendMessageW(g_app.hwndEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.fontInput), TRUE);
+    SendMessageW(g_app.hwndEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_app.fontInput.get()), TRUE);
     MoveWindow(g_app.hwndEdit, pad + editPadX, editTop, (clientW - pad * 2) - editPadX * 2, editInnerH, TRUE);
-    y += editCardH + Sx(6);
+    y += editCardH + Sx(5);
 
     // Live Preview Bar
     MoveWindow(g_app.hwndPreview, pad, y, clientW - pad * 2, prevH, TRUE);
-    y += prevH + (showStd ? Sx(8) : pad);
+    y += prevH + (showStd ? Sx(6) : pad);
 
     // Keypad Grid
     for (const auto& def : g_app.keyDefs) {
@@ -722,7 +791,7 @@ void ApplyLayout() {
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     if (!g_app.hasDwmRound) {
-        const int r = Sx(24);
+        const int r = Sx(20);
         HRGN rgn = CreateRoundRectRgn(0, 0, winW + 1, winH + 1, r, r);
         SetWindowRgn(g_app.hwndMain, rgn, TRUE);
     }
@@ -736,6 +805,8 @@ void UpdateTrayTooltip(HWND hwnd) {
     const std::wstring tip = std::wstring(L"NumLock Calculator (") + sys::GetHotkeyLabel(g_app.settings.hotkeyMode) + L")";
     wcscpy_s(nid.szTip, ARRAYSIZE(nid.szTip), tip.c_str());
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+    UpdateTooltipText(g_app.hwndBtnMin,
+        std::wstring(L"Свернуть в трей (") + sys::GetHotkeyLabel(g_app.settings.hotkeyMode) + L")");
 }
 
 void BuildTrayIcon(HWND hwnd) {
@@ -745,12 +816,13 @@ void BuildTrayIcon(HWND hwnd) {
     nid.uCallbackMessage = sys::WM_APP_TRAY;
     const int cx = GetSystemMetrics(SM_CXSMICON);
     const int cy = GetSystemMetrics(SM_CYSMICON);
-    nid.hIcon = reinterpret_cast<HICON>(LoadImageW(
+    HICON customIcon = reinterpret_cast<HICON>(LoadImageW(
         GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
-    if (!nid.hIcon) nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    nid.hIcon = customIcon ? customIcon : LoadIconW(nullptr, IDI_APPLICATION);
     const std::wstring tip = std::wstring(L"NumLock Calculator (") + sys::GetHotkeyLabel(g_app.settings.hotkeyMode) + L")";
     wcscpy_s(nid.szTip, ARRAYSIZE(nid.szTip), tip.c_str());
     Shell_NotifyIconW(NIM_ADD, &nid);
+    if (customIcon) DestroyIcon(customIcon);
 }
 
 void RemoveTrayIcon(HWND hwnd) {
@@ -795,6 +867,7 @@ void ShowAppMenu(HWND hwnd, POINT pt, UINT flags, TPMPARAMS* tpm = nullptr, bool
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g_app.settings.copyOnEnter   ? MF_CHECKED : 0), IDM_COPY_ON_ENTER,   L"Копировать результат по Enter");
     AppendMenuW(menu, MF_STRING | (g_app.settings.copyWithComma ? MF_CHECKED : 0), IDM_COPY_WITH_COMMA, L"Копировать с запятой (,)");
+    AppendMenuW(menu, MF_STRING | (g_app.settings.keepNumLockOn ? MF_CHECKED : 0), IDM_KEEP_NUMLOCK_ON, L"Всегда держать NumLock включённым");
     AppendMenuW(menu, MF_STRING | (sys::IsAutoStartEnabled()    ? MF_CHECKED : 0), IDM_AUTOSTART,       L"Запускать вместе с Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Выход");
@@ -863,6 +936,12 @@ LRESULT CALLBACK BtnSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             break;
+
+        case WM_CAPTURECHANGED:
+            if (g_app.hwndEdit && GetForegroundWindow() == g_app.hwndMain && !g_app.titleMenuOpen) {
+                SetFocus(g_app.hwndEdit);
+            }
+            break;
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
@@ -885,9 +964,19 @@ LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             break;
         }
 
-        case WM_PASTE:
-            SendMessageW(hwnd, EM_PASTESPECIAL, CF_UNICODETEXT, 0);
+        case WM_PASTE: {
+            std::wstring text = sys::ReadTextFromClipboard(g_app.hwndMain);
+            std::wstring clean;
+            clean.reserve(text.size());
+            for (wchar_t c : text) {
+                if (c != L'\r' && c != L'\n') clean.push_back(c);
+            }
+            if (!clean.empty()) {
+                g_app.justCommitted = false;
+                SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(clean.c_str()));
+            }
             return 0;
+        }
 
         case WM_SYSKEYDOWN:
             if ((wParam == 'A' || wParam == 'a') && (GetKeyState(VK_MENU) & 0x8000)) {
@@ -896,7 +985,12 @@ LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
             break;
 
-        case WM_KEYDOWN:
+        case WM_SYSCHAR:
+            if (wParam == 'A' || wParam == 'a') return 0; // Suppress Windows system beep on Alt+A
+            break;
+
+        case WM_KEYDOWN: {
+            const bool isExtended = (lParam & (1LL << 24)) != 0;
             if (wParam == VK_RETURN) { OnCommit(); return 0; }
             if (wParam == VK_ESCAPE) {
                 if (GetWindowTextLengthW(hwnd) > 0) {
@@ -904,14 +998,42 @@ LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     g_app.justCommitted = false; g_app.historyCursor = -1;
                     UpdateLivePreview();
                 } else {
-                    sys::HideAndRestoreFocus(g_app.hwndMain);
+                    sys::HideAndRestoreFocus(g_app.hwndMain, g_app.settings.keepNumLockOn);
                 }
                 return 0;
             }
-            if (wParam == VK_TAB)  { InsertTokenAtCaret(L"ans"); return 0; }
-            if (wParam == VK_UP)   { NavigateHistory(1);  return 0; }
-            if (wParam == VK_DOWN) { NavigateHistory(-1); return 0; }
+            if (wParam == VK_TAB) { InsertTokenAtCaret(L"ans"); return 0; }
+
+            // Real arrow keys have KF_EXTENDED == 1; physical Numpad keys with NumLock OFF have KF_EXTENDED == 0.
+            if (isExtended) {
+                if (wParam == VK_UP)   { NavigateHistory(1);  return 0; }
+                if (wParam == VK_DOWN) { NavigateHistory(-1); return 0; }
+            } else {
+                wchar_t numpadChar = 0;
+                switch (wParam) {
+                    case VK_INSERT: numpadChar = L'0'; break;
+                    case VK_END:    numpadChar = L'1'; break;
+                    case VK_DOWN:   numpadChar = L'2'; break;
+                    case VK_NEXT:   numpadChar = L'3'; break;
+                    case VK_LEFT:   numpadChar = L'4'; break;
+                    case VK_CLEAR:  numpadChar = L'5'; break;
+                    case VK_RIGHT:  numpadChar = L'6'; break;
+                    case VK_HOME:   numpadChar = L'7'; break;
+                    case VK_UP:     numpadChar = L'8'; break;
+                    case VK_PRIOR:  numpadChar = L'9'; break;
+                    case VK_DELETE: numpadChar = L'.'; break;
+                    default: break;
+                }
+                if (numpadChar != 0) {
+                    SendMessageW(hwnd, WM_CHAR, static_cast<WPARAM>(numpadChar), 0);
+                    if (g_app.settings.keepNumLockOn) {
+                        PostMessageW(g_app.hwndMain, sys::WM_APP_ENSURE_NUMLOCK, 0, 0);
+                    }
+                    return 0;
+                }
+            }
             break;
+        }
 
         case WM_CHAR: {
             const wchar_t ch = static_cast<wchar_t>(wParam);
@@ -941,13 +1063,13 @@ LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             }
 
             if (ch == L'(') {
+                g_app.justCommitted = false;
                 CHARRANGE cr{};
                 SendMessageW(hwnd, EM_EXGETSEL, 0, reinterpret_cast<LPARAM>(&cr));
                 if (cr.cpMax > cr.cpMin) {
                     const std::wstring wrapped = L"(" + GetEditText().substr(cr.cpMin, cr.cpMax - cr.cpMin) + L")";
                     SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(wrapped.c_str()));
                 } else {
-                    g_app.justCommitted = false;
                     SendMessageW(hwnd, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"()"));
                     CHARRANGE inside{cr.cpMin + 1, cr.cpMin + 1};
                     SendMessageW(hwnd, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&inside));
@@ -979,11 +1101,9 @@ void DrawPreviewBar(const DRAWITEMSTRUCT* dis) {
     const RECT& rc = dis->rcItem;
     const int w = rc.right - rc.left;
     const int h = rc.bottom - rc.top;
-    if (w <= 0 || h <= 0) return;
-
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+    ScopedMemDc mem(hdc, w, h);
+    if (!mem.valid()) return;
+    HDC memDc = mem.dc();
 
     const bool hovered = (g_app.hoveredHwnd == dis->hwndItem);
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
@@ -1027,28 +1147,26 @@ void DrawPreviewBar(const DRAWITEMSTRUCT* dis) {
     int rightStart = Sx(8);
     if (!isErr) {
         const wchar_t* hint = g_app.showCopiedFlash ? L"Скопировано" : L"Клик — копировать";
-        SelectObject(memDc, g_app.fontSmall);
-        SIZE hintSz{};
-        GetTextExtentPoint32W(memDc, hint, static_cast<int>(wcslen(hint)), &hintSz);
-        RECT leftRc{Sx(24), 0, Sx(24) + hintSz.cx + Sx(4), h};
+        mem.selectFont(g_app.fontSmall);
+        RECT calcRc{0, 0, 0, h};
+        DrawTextW(memDc, hint, -1, &calcRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_CALCRECT);
+        const int leftX = Sx(21);
+        RECT leftRc{leftX, 0, leftX + (calcRc.right - calcRc.left) + Sx(6), h};
         SetTextColor(memDc, g_app.showCopiedFlash ? g_app.theme.textOk : (hovered ? g_app.theme.text : g_app.theme.textMuted));
-        DrawTextW(memDc, hint, -1, &leftRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        rightStart = leftRc.right + Sx(8);
+        DrawTextW(memDc, hint, -1, &leftRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+        rightStart = leftRc.right + Sx(6);
     }
 
     // Right preview value (guaranteed no overlap with left hint)
     RECT rightRc{std::min(rightStart, w - Sx(8)), 0, w - Sx(8), h};
-    SelectObject(memDc, isErr ? g_app.fontUi : g_app.fontPreview);
+    mem.selectFont(isErr ? g_app.fontUi : g_app.fontPreview);
     COLORREF valCol = g_app.theme.textMuted;
     if (g_app.showCopiedFlash || g_app.previewStat == calc::EvalStatus::Ok) valCol = g_app.theme.textOk;
     else if (g_app.previewStat == calc::EvalStatus::Error) valCol = g_app.theme.textErr;
     SetTextColor(memDc, valCol);
     DrawTextW(memDc, g_app.previewText.c_str(), -1, &rightRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-    BitBlt(hdc, rc.left, rc.top, w, h, memDc, 0, 0, SRCCOPY);
-    SelectObject(memDc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDc);
+    mem.blitTo(hdc, rc.left, rc.top);
 }
 
 void DrawModernButton(const DRAWITEMSTRUCT* dis) {
@@ -1068,9 +1186,9 @@ void DrawModernButton(const DRAWITEMSTRUCT* dis) {
     const bool hovered    = (g_app.hoveredHwnd == dis->hwndItem);
     const bool pressed    = (dis->itemState & ODS_SELECTED) != 0;
 
-    HDC memDc = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+    ScopedMemDc mem(hdc, w, h);
+    if (!mem.valid()) return;
+    HDC memDc = mem.dc();
 
     {
         Gdiplus::Graphics g(memDc);
@@ -1079,7 +1197,7 @@ void DrawModernButton(const DRAWITEMSTRUCT* dis) {
 
         const float fw = static_cast<float>(w);
         const float fh = static_cast<float>(h);
-        const float s  = static_cast<float>(Sx(1));
+        const float s  = static_cast<float>(Sx(1)) * 0.85f;
 
         if (isTitleBtn) {
             bool drawBg = false;
@@ -1205,17 +1323,14 @@ void DrawModernButton(const DRAWITEMSTRUCT* dis) {
                 GetWindowTextW(dis->hwndItem, label, 32);
                 SetBkMode(memDc, TRANSPARENT);
                 SetTextColor(memDc, textCol);
-                SelectObject(memDc, isAns ? g_app.fontAns : (isSci ? g_app.fontSci : (isAccent ? g_app.fontPreview : g_app.fontStd)));
+                mem.selectFont(isAns ? g_app.fontAns : (isSci ? g_app.fontSci : (isAccent ? g_app.fontPreview : g_app.fontStd)));
                 RECT textRc{0, 0, w, h};
                 DrawTextW(memDc, label, -1, &textRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
         }
     }
 
-    BitBlt(hdc, rc.left, rc.top, w, h, memDc, 0, 0, SRCCOPY);
-    SelectObject(memDc, oldBmp);
-    DeleteObject(bmp);
-    DeleteDC(memDc);
+    mem.blitTo(hdc, rc.left, rc.top);
 }
 
 void DrawHistoryItem(const DRAWITEMSTRUCT* dis) {
@@ -1224,17 +1339,13 @@ void DrawHistoryItem(const DRAWITEMSTRUCT* dis) {
     const RECT& rc = dis->rcItem;
     const bool selected = (dis->itemState & ODS_SELECTED) != 0;
 
-    HBRUSH br = CreateSolidBrush(selected ? g_app.theme.hoverPill : g_app.theme.historyBg);
-    FillRect(hdc, &rc, br);
-    DeleteObject(br);
+    FillRect(hdc, &rc, selected ? g_app.hoverPillBrush.get() : g_app.historyBrush.get());
 
     // Subtle bottom divider
-    HPEN pen = CreatePen(PS_SOLID, 1, g_app.theme.subtleBorder);
-    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    HGDIOBJ oldPen = SelectObject(hdc, g_app.subtlePen.get());
     MoveToEx(hdc, rc.left + Sx(8), rc.bottom - 1, nullptr);
     LineTo(hdc, rc.right - Sx(8), rc.bottom - 1);
     SelectObject(hdc, oldPen);
-    DeleteObject(pen);
 
     const int len = static_cast<int>(SendMessageW(dis->hwndItem, LB_GETTEXTLEN, dis->itemID, 0));
     if (len <= 0) return;
@@ -1252,7 +1363,7 @@ void DrawHistoryItem(const DRAWITEMSTRUCT* dis) {
     const int padX = Sx(10);
 
     // Measure result width on the right
-    SelectObject(hdc, g_app.fontHistRes);
+    HGDIOBJ oldFont = SelectObject(hdc, g_app.fontHistRes.get());
     SIZE resSize{};
     GetTextExtentPoint32W(hdc, res.c_str(), static_cast<int>(res.size()), &resSize);
 
@@ -1261,9 +1372,10 @@ void DrawHistoryItem(const DRAWITEMSTRUCT* dis) {
     DrawTextW(hdc, res.c_str(), -1, &resRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     RECT exprRc{rc.left + padX, rc.top, std::max(rc.left + padX, resRc.left - Sx(8)), rc.bottom - 1};
-    SelectObject(hdc, g_app.fontHistExpr);
+    SelectObject(hdc, g_app.fontHistExpr.get());
     SetTextColor(hdc, g_app.theme.textMuted);
     DrawTextW(hdc, expr.c_str(), -1, &exprRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(hdc, oldFont);
 }
 
 void CreateControls(HWND hwnd) {
@@ -1285,8 +1397,18 @@ void CreateControls(HWND hwnd) {
     g_app.hwndEdit = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_INPUT)), nullptr, nullptr);
-    SendMessageW(g_app.hwndEdit, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
-    SetWindowSubclass(g_app.hwndEdit, EditSubclassProc, kEditSubclassId, 0);
+    g_app.isRichEdit = (g_app.hwndEdit != nullptr);
+    if (!g_app.hwndEdit) {
+        g_app.hwndEdit = CreateWindowExW(0, L"EDIT", L"",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
+            reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_INPUT)), nullptr, nullptr);
+    }
+    if (g_app.hwndEdit) {
+        if (g_app.isRichEdit) {
+            SendMessageW(g_app.hwndEdit, EM_SETEVENTMASK, 0, ENM_CHANGE | ENM_SELCHANGE);
+        }
+        SetWindowSubclass(g_app.hwndEdit, EditSubclassProc, kEditSubclassId, 0);
+    }
 
     g_app.hwndPreview = mkBtn(L"", IDC_BTN_PREVIEW);
 
@@ -1349,10 +1471,9 @@ void PaintMainWindow(HWND hwnd) {
     GetClientRect(hwnd, &rc);
     const int w = rc.right - rc.left;
     const int h = rc.bottom - rc.top;
-    if (w > 0 && h > 0) {
-        HDC memDc = CreateCompatibleDC(hdc);
-        HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-        HGDIOBJ oldBmp = SelectObject(memDc, bmp);
+    ScopedMemDc mem(hdc, w, h);
+    if (mem.valid()) {
+        HDC memDc = mem.dc();
 
         {
             Gdiplus::Graphics g(memDc);
@@ -1410,7 +1531,7 @@ void PaintMainWindow(HWND hwnd) {
             // Subtle outer 1px rounded window border
             Gdiplus::GraphicsPath outerPath;
             AddRoundedRect(outerPath, 0.5f, 0.5f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f,
-                           g_app.hasDwmRound ? static_cast<float>(Sx(8)) : static_cast<float>(Sx(12)));
+                           g_app.hasDwmRound ? static_cast<float>(Sx(8)) : static_cast<float>(Sx(10)));
             Gdiplus::Pen outerPen(ToGpColor(g_app.theme.border), 1.0f);
             g.DrawPath(&outerPen, &outerPath);
         }
@@ -1419,16 +1540,13 @@ void PaintMainWindow(HWND hwnd) {
         if (g_app.settings.showHistory && g_app.engine.history().empty()) {
             SetBkMode(memDc, TRANSPARENT);
             SetTextColor(memDc, g_app.theme.textMuted);
-            SelectObject(memDc, g_app.fontUi);
+            mem.selectFont(g_app.fontUi);
             RECT emptyRc = g_app.historyCardRc;
             DrawTextW(memDc, L"История пуста — нажмите Enter для записи расчёта", -1, &emptyRc,
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
 
-        BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
-        SelectObject(memDc, oldBmp);
-        DeleteObject(bmp);
-        DeleteDC(memDc);
+        mem.blitTo(hdc, 0, 0);
     }
     EndPaint(hwnd, &ps);
 }
@@ -1444,9 +1562,32 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             g_app.hasDwmRound = SUCCEEDED(
                 DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref)));
             RecreateFonts(); CreateControls(hwnd); ApplyTheme(); ApplyLayout();
-            UpdateAnsTooltip(); UpdatePinTooltip(); BuildTrayIcon(hwnd); sys::InstallNumLockHook(hwnd);
+            UpdateAnsTooltip(); UpdatePinTooltip(); BuildTrayIcon(hwnd); UpdateTrayTooltip(hwnd);
+            sys::InstallNumLockHook(hwnd);
+            if (g_app.settings.keepNumLockOn) PostMessageW(hwnd, sys::WM_APP_ENSURE_NUMLOCK, 0, 0);
             return 0;
         }
+
+        case WM_ACTIVATE: {
+            const LRESULT res = DefWindowProcW(hwnd, msg, wParam, lParam);
+            if (LOWORD(wParam) != WA_INACTIVE) {
+                if (g_app.hwndEdit && !g_app.titleMenuOpen) {
+                    SetFocus(g_app.hwndEdit);
+                }
+                if (g_app.settings.keepNumLockOn) {
+                    PostMessageW(hwnd, sys::WM_APP_ENSURE_NUMLOCK, 0, 0);
+                }
+            }
+            return res;
+        }
+
+        case sys::WM_APP_ENSURE_NUMLOCK:
+            if (g_app.settings.keepNumLockOn) sys::EnsureNumLockOn();
+            return 0;
+
+        case WM_LBUTTONDOWN:
+            if (g_app.hwndEdit) SetFocus(g_app.hwndEdit);
+            return 0;
 
         case WM_NCHITTEST: {
             POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
@@ -1455,13 +1596,27 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return HTCLIENT;
         }
 
-        case sys::WM_APP_TOGGLE: sys::ToggleWindowWithFocus(hwnd, g_app.hwndEdit, g_app.settings.pinned); return 0;
+        case sys::WM_APP_TOGGLE:
+            sys::ToggleWindowWithFocus(hwnd, g_app.hwndEdit, g_app.settings.pinned, g_app.settings.keepNumLockOn);
+            if (IsWindowVisible(hwnd) && g_app.hwndEdit) {
+                SetFocus(g_app.hwndEdit);
+                SendMessageW(g_app.hwndEdit, EM_SETSEL, 0, -1);
+            }
+            return 0;
         case sys::WM_APP_TRAY:
-            if (lParam == WM_LBUTTONUP) sys::ToggleWindowWithFocus(hwnd, g_app.hwndEdit, g_app.settings.pinned);
+            if (lParam == WM_LBUTTONUP) sys::ToggleWindowWithFocus(hwnd, g_app.hwndEdit, g_app.settings.pinned, g_app.settings.keepNumLockOn);
             else if (lParam == WM_RBUTTONUP) ShowTrayMenu(hwnd);
             return 0;
 
-        case WM_DPICHANGED: g_app.dpi = HIWORD(wParam); RecreateFonts(); ApplyLayout(); return 0;
+        case WM_DPICHANGED: {
+            g_app.dpi = HIWORD(wParam);
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            RecreateFonts(); ApplyLayout();
+            return 0;
+        }
         case WM_SETTINGCHANGE:
             if (lParam && wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) ApplyTheme();
             return 0;
@@ -1469,7 +1624,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_MEASUREITEM: {
             auto* mis = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
             if (mis && mis->CtlID == IDC_LIST_HISTORY) {
-                mis->itemHeight = static_cast<UINT>(Sx(28));
+                mis->itemHeight = static_cast<UINT>(Sx(23));
                 return TRUE;
             }
             break;
@@ -1496,14 +1651,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             HDC hdc = reinterpret_cast<HDC>(wParam);
             SetBkColor(hdc, g_app.theme.titleBg);
             SetTextColor(hdc, g_app.theme.titleText);
-            return reinterpret_cast<LRESULT>(g_app.titleBrush);
+            return reinterpret_cast<LRESULT>(g_app.titleBrush.get());
         }
 
         case WM_CTLCOLORLISTBOX: {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             SetBkColor(hdc, g_app.theme.historyBg);
             SetTextColor(hdc, g_app.theme.text);
-            return reinterpret_cast<LRESULT>(g_app.historyBrush);
+            return reinterpret_cast<LRESULT>(g_app.historyBrush.get());
         }
 
         case WM_NOTIFY:
@@ -1516,6 +1671,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
 
         case WM_MOVE: if (IsWindowVisible(hwnd)) SaveWindowPos(); return 0;
+        case WM_EXITSIZEMOVE: if (IsWindowVisible(hwnd)) { SaveWindowPos(); sys::SaveSettings(g_app.settings); } return 0;
 
         case WM_COMMAND: {
             const int id = LOWORD(wParam), code = HIWORD(wParam);
@@ -1550,32 +1706,39 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 case IDC_BTN_PIN:
                     g_app.settings.pinned = !g_app.settings.pinned;
                     ApplyPinnedState();
+                    sys::SaveSettings(g_app.settings);
                     SetFocus(g_app.hwndEdit);
                     return 0;
                 case IDC_BTN_MIN:
                 case IDC_BTN_HIDE:
-                    sys::HideAndRestoreFocus(hwnd);
+                    sys::HideAndRestoreFocus(hwnd, g_app.settings.keepNumLockOn);
                     return 0;
-                case IDM_SHOW:           sys::ToggleWindowWithFocus(hwnd, g_app.hwndEdit, g_app.settings.pinned); return 0;
-                case IDM_VIEW_COMPACT:   g_app.settings.viewMode = 0; ApplyLayout(); return 0;
-                case IDM_VIEW_STANDARD:  g_app.settings.viewMode = 1; ApplyLayout(); return 0;
-                case IDM_VIEW_SCI:       g_app.settings.viewMode = 2; ApplyLayout(); return 0;
-                case IDM_ANGLE_DEG:      g_app.settings.angleMode = 0; g_app.engine.setAngleMode(calc::AngleMode::Deg);  UpdateLivePreview(); return 0;
-                case IDM_ANGLE_RAD:      g_app.settings.angleMode = 1; g_app.engine.setAngleMode(calc::AngleMode::Rad);  UpdateLivePreview(); return 0;
-                case IDM_ANGLE_GRAD:     g_app.settings.angleMode = 2; g_app.engine.setAngleMode(calc::AngleMode::Grad); UpdateLivePreview(); return 0;
-                case IDM_THEME_SYSTEM:      g_app.settings.themeMode = 0; ApplyTheme(); return 0;
-                case IDM_THEME_LIGHT:       g_app.settings.themeMode = 1; ApplyTheme(); return 0;
-                case IDM_THEME_DARK:        g_app.settings.themeMode = 2; ApplyTheme(); return 0;
-                case IDM_HOTKEY_NUMLOCK:    g_app.settings.hotkeyMode = 0; sys::SetHotkeyMode(0); UpdateTrayTooltip(hwnd); return 0;
-                case IDM_HOTKEY_SCROLLLOCK: g_app.settings.hotkeyMode = 1; sys::SetHotkeyMode(1); UpdateTrayTooltip(hwnd); return 0;
-                case IDM_HOTKEY_PAUSE:      g_app.settings.hotkeyMode = 2; sys::SetHotkeyMode(2); UpdateTrayTooltip(hwnd); return 0;
-                case IDM_HOTKEY_CTRLALTSPACE: g_app.settings.hotkeyMode = 3; sys::SetHotkeyMode(3); UpdateTrayTooltip(hwnd); return 0;
-                case IDM_HOTKEY_F9:         g_app.settings.hotkeyMode = 4; sys::SetHotkeyMode(4); UpdateTrayTooltip(hwnd); return 0;
-                case IDM_TOGGLE_HISTORY:    g_app.settings.showHistory = !g_app.settings.showHistory; ApplyLayout(); return 0;
-                case IDM_COPY_ON_ENTER:     g_app.settings.copyOnEnter = !g_app.settings.copyOnEnter; return 0;
-                case IDM_COPY_WITH_COMMA:   g_app.settings.copyWithComma = !g_app.settings.copyWithComma; return 0;
-                case IDM_AUTOSTART:         sys::SetAutoStartEnabled(!sys::IsAutoStartEnabled()); return 0;
-                case IDM_EXIT:              g_app.reallyQuit = true; DestroyWindow(hwnd); return 0;
+                case IDM_SHOW:                sys::ToggleWindowWithFocus(hwnd, g_app.hwndEdit, g_app.settings.pinned, g_app.settings.keepNumLockOn); return 0;
+                case IDM_VIEW_COMPACT:        g_app.settings.viewMode = 0; ApplyLayout(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_VIEW_STANDARD:       g_app.settings.viewMode = 1; ApplyLayout(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_VIEW_SCI:            g_app.settings.viewMode = 2; ApplyLayout(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_ANGLE_DEG:           g_app.settings.angleMode = 0; g_app.engine.setAngleMode(calc::AngleMode::Deg);  UpdateLivePreview(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_ANGLE_RAD:           g_app.settings.angleMode = 1; g_app.engine.setAngleMode(calc::AngleMode::Rad);  UpdateLivePreview(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_ANGLE_GRAD:          g_app.settings.angleMode = 2; g_app.engine.setAngleMode(calc::AngleMode::Grad); UpdateLivePreview(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_THEME_SYSTEM:        g_app.settings.themeMode = 0; ApplyTheme(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_THEME_LIGHT:         g_app.settings.themeMode = 1; ApplyTheme(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_THEME_DARK:          g_app.settings.themeMode = 2; ApplyTheme(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_HOTKEY_NUMLOCK:      g_app.settings.hotkeyMode = 0; sys::SetHotkeyMode(0); UpdateTrayTooltip(hwnd); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_HOTKEY_SCROLLLOCK:   g_app.settings.hotkeyMode = 1; sys::SetHotkeyMode(1); UpdateTrayTooltip(hwnd); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_HOTKEY_PAUSE:        g_app.settings.hotkeyMode = 2; sys::SetHotkeyMode(2); UpdateTrayTooltip(hwnd); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_HOTKEY_CTRLALTSPACE: g_app.settings.hotkeyMode = 3; sys::SetHotkeyMode(3); UpdateTrayTooltip(hwnd); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_HOTKEY_F9:           g_app.settings.hotkeyMode = 4; sys::SetHotkeyMode(4); UpdateTrayTooltip(hwnd); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_TOGGLE_HISTORY:      g_app.settings.showHistory = !g_app.settings.showHistory; ApplyLayout(); sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_COPY_ON_ENTER:       g_app.settings.copyOnEnter = !g_app.settings.copyOnEnter; sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_COPY_WITH_COMMA:     g_app.settings.copyWithComma = !g_app.settings.copyWithComma; sys::SaveSettings(g_app.settings); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_KEEP_NUMLOCK_ON:
+                    g_app.settings.keepNumLockOn = !g_app.settings.keepNumLockOn;
+                    sys::SaveSettings(g_app.settings);
+                    if (g_app.settings.keepNumLockOn) PostMessageW(hwnd, sys::WM_APP_ENSURE_NUMLOCK, 0, 0);
+                    SetFocus(g_app.hwndEdit);
+                    return 0;
+                case IDM_AUTOSTART:           sys::SetAutoStartEnabled(!sys::IsAutoStartEnabled()); SetFocus(g_app.hwndEdit); return 0;
+                case IDM_EXIT:                g_app.reallyQuit = true; DestroyWindow(hwnd); return 0;
             }
 
             for (const auto& def : g_app.keyDefs) {
@@ -1604,26 +1767,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
+        case WM_ENDSESSION:
+            if (wParam) { SaveWindowPos(); sys::SaveSettings(g_app.settings); }
+            return 0;
+
         case WM_CLOSE:
-            if (!g_app.reallyQuit) { sys::HideAndRestoreFocus(hwnd); return 0; }
+            if (!g_app.reallyQuit) { sys::HideAndRestoreFocus(hwnd, g_app.settings.keepNumLockOn); return 0; }
             DestroyWindow(hwnd); return 0;
 
         case WM_DESTROY:
             SaveWindowPos(); sys::SaveSettings(g_app.settings); sys::UninstallNumLockHook(); RemoveTrayIcon(hwnd);
-            if (g_app.bgBrush) DeleteObject(g_app.bgBrush);
-            if (g_app.titleBrush) DeleteObject(g_app.titleBrush);
-            if (g_app.surfaceBrush) DeleteObject(g_app.surfaceBrush);
-            if (g_app.historyBrush) DeleteObject(g_app.historyBrush);
-            if (g_app.fontUi) DeleteObject(g_app.fontUi);
-            if (g_app.fontUiMedium) DeleteObject(g_app.fontUiMedium);
-            if (g_app.fontSmall) DeleteObject(g_app.fontSmall);
-            if (g_app.fontSci) DeleteObject(g_app.fontSci);
-            if (g_app.fontAns) DeleteObject(g_app.fontAns);
-            if (g_app.fontStd) DeleteObject(g_app.fontStd);
-            if (g_app.fontInput) DeleteObject(g_app.fontInput);
-            if (g_app.fontPreview) DeleteObject(g_app.fontPreview);
-            if (g_app.fontHistExpr) DeleteObject(g_app.fontHistExpr);
-            if (g_app.fontHistRes) DeleteObject(g_app.fontHistRes);
+            g_app.releaseGdi();
             PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -1659,8 +1813,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     wc.style         = CS_DROPSHADOW;
     wc.lpfnWndProc   = MainWndProc;
     wc.hInstance     = hInst;
-    wc.hIcon         = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
-    wc.hIconSm       = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+    wc.hIcon         = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hIconSm       = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR | LR_SHARED));
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kWindowClass;
     RegisterClassExW(&wc);

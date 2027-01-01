@@ -26,6 +26,11 @@ jobs:
         run: |
           cmake --build NumLockCalc/build --config Release
 
+      - name: Run Unit Tests (CTest)
+        shell: pwsh
+        run: |
+          ctest --test-dir NumLockCalc/build -C Release --output-on-failure
+
       - name: Prepare release artifacts
         shell: pwsh
         run: |

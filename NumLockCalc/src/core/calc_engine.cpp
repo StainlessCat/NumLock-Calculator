@@ -14,14 +14,8 @@
 namespace calc {
 namespace {
 
-constexpr int8_t  kMaxDecScale   = 18;
+constexpr int8_t  kMaxDecScale    = 18;
 constexpr int64_t kMaxDecMantissa = 9'000'000'000'000'000'000LL; // 9e18
-
-constexpr int64_t pow10Table(int8_t n) {
-    int64_t p = 1;
-    for (int8_t i = 0; i < n; ++i) p *= 10;
-    return p;
-}
 
 Decimal normalizeDec(Decimal d) {
     if (d.mantissa == 0) return {0, 0};
@@ -72,7 +66,10 @@ std::optional<Decimal> parseDecimal(std::string_view s) {
         ++i;
         auto [ptr, ec] = std::from_chars(s.data() + i, s.data() + s.size(), exp10);
         if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
+        if (exp10 < -100 || exp10 > 100) return std::nullopt;
     }
+
+    if (mant == 0) return Decimal{0, 0};
 
     int32_t scale = fracDigits - exp10;
     while (scale < 0) {
@@ -204,7 +201,8 @@ std::string formatDecimal(Decimal d) {
     d = normalizeDec(d);
     if (d.mantissa == 0) return "0";
     const bool neg = d.mantissa < 0;
-    std::string digits = std::to_string(neg ? -static_cast<uint64_t>(d.mantissa) : static_cast<uint64_t>(d.mantissa));
+    const uint64_t absMant = static_cast<uint64_t>(neg ? -d.mantissa : d.mantissa);
+    std::string digits = std::to_string(absMant);
     std::string out = neg ? "-" : "";
     if (d.scale == 0) {
         out += digits;
@@ -248,7 +246,7 @@ struct Token {
 
 struct ParseError : std::runtime_error {
     bool incomplete;
-    ParseError(const std::string& msg, bool inc = false)
+    explicit ParseError(const std::string& msg, bool inc = false)
         : std::runtime_error(msg), incomplete(inc) {}
 };
 
@@ -271,6 +269,28 @@ std::vector<Token> tokenize(std::string_view input) {
             continue;
         }
 
+        // Normalize common UTF-8 spaces and typographic math operators (pasted from Excel/web/history)
+        if (ch >= 0x80) {
+            const std::string_view rem = input.substr(i);
+            if (rem.starts_with("\xC2\xA0")) { i += 2; continue; }                       // U+00A0 NBSP
+            if (rem.starts_with("\xE2\x80\x89") || rem.starts_with("\xE2\x80\xAF")) {    // U+2009 / U+202F thin space
+                i += 3; continue;
+            }
+            if (rem.starts_with("\xC3\x97")) { tokens.push_back({TokenType::Star,  0.0, {}}); i += 2; continue; } // ×
+            if (rem.starts_with("\xC3\xB7")) { tokens.push_back({TokenType::Slash, 0.0, {}}); i += 2; continue; } // ÷
+            if (rem.starts_with("\xE2\x88\x92") || rem.starts_with("\xE2\x80\x93")) {                             // − / –
+                tokens.push_back({TokenType::Minus, 0.0, {}}); i += 3; continue;
+            }
+
+            // Extract full UTF-8 codepoint for clean error message
+            size_t cpLen = 1;
+            if ((ch & 0xE0) == 0xC0) cpLen = 2;
+            else if ((ch & 0xF0) == 0xE0) cpLen = 3;
+            else if ((ch & 0xF8) == 0xF0) cpLen = 4;
+            cpLen = std::min(cpLen, rem.size());
+            throw ParseError("Недопустимый символ: '" + std::string(rem.substr(0, cpLen)) + "'");
+        }
+
         if (std::isdigit(ch) || ch == '.' || ch == ',') {
             std::string numStr;
             bool hasDot = false;
@@ -286,6 +306,18 @@ std::vector<Token> tokenize(std::string_view input) {
                     hasDot = true;
                     numStr.push_back('.');
                     ++i;
+                } else if (!hasDot && hasDigit) {
+                    // Allow Unicode thousands separators (NBSP U+00A0, thin space U+2009, narrow NBSP U+202F) inside integer part
+                    const std::string_view rem = input.substr(i);
+                    if (rem.starts_with("\xC2\xA0") && rem.size() > 2 &&
+                        std::isdigit(static_cast<unsigned char>(rem[2]))) {
+                        i += 2;
+                    } else if ((rem.starts_with("\xE2\x80\x89") || rem.starts_with("\xE2\x80\xAF")) &&
+                               rem.size() > 3 && std::isdigit(static_cast<unsigned char>(rem[3]))) {
+                        i += 3;
+                    } else {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -358,8 +390,8 @@ std::vector<Token> tokenize(std::string_view input) {
 
 double toRadians(double x, AngleMode mode) {
     switch (mode) {
-        case AngleMode::Deg:  return x * (std::numbers::pi / 180.0);
-        case AngleMode::Grad: return x * (std::numbers::pi / 200.0);
+        case AngleMode::Deg:  return std::fmod(x, 360.0) * (std::numbers::pi / 180.0);
+        case AngleMode::Grad: return std::fmod(x, 400.0) * (std::numbers::pi / 200.0);
         case AngleMode::Rad:  return x;
     }
     return x;
@@ -379,13 +411,13 @@ double snapZero(double v) {
 }
 
 double calcFactorial(double x) {
-    if (x < 0.0 || std::abs(x - std::round(x)) > 1e-12) {
+    if (!std::isfinite(x) || x < 0.0 || std::abs(x - std::round(x)) > 1e-12) {
         throw ParseError("Факториал определён только для целых >= 0");
     }
-    const int n = static_cast<int>(std::round(x));
-    if (n > 170) {
+    if (x > 170.0) {
         throw ParseError("Переполнение факториала (макс. 170!)");
     }
+    const int n = static_cast<int>(std::round(x));
     double res = 1.0;
     for (int k = 2; k <= n; ++k) res *= static_cast<double>(k);
     return res;
@@ -424,8 +456,23 @@ public:
     }
 
 private:
+    static constexpr int kMaxDepth = 128;
+
+    struct DepthGuard {
+        int& depth;
+        explicit DepthGuard(int& d) : depth(d) {
+            if (++depth > kMaxDepth) {
+                throw ParseError("Слишком глубокая вложенность выражения");
+            }
+        }
+        ~DepthGuard() { --depth; }
+        DepthGuard(const DepthGuard&) = delete;
+        DepthGuard& operator=(const DepthGuard&) = delete;
+    };
+
     const std::vector<Token>& tokens_;
     size_t                 pos_    = 0;
+    int                    depth_  = 0;
     double                 ans_    = 0.0;
     std::optional<Decimal> ansDec_;
     AngleMode              mode_   = AngleMode::Deg;
@@ -549,6 +596,7 @@ private:
     }
 
     TermValue parseAddSub() {
+        DepthGuard guard(depth_);
         TermValue left = parseMulDiv();
         left.isPercent = false;
 
@@ -603,6 +651,7 @@ private:
     }
 
     TermValue parseUnary() {
+        DepthGuard guard(depth_);
         if (peek().type == TokenType::Plus) {
             consume();
             return parseUnary();
@@ -713,6 +762,30 @@ bool isOnlyWhitespace(std::string_view sv) {
     });
 }
 
+struct RawEval {
+    EvalResult             res;
+    std::optional<Decimal> dec;
+};
+
+RawEval evaluateInternal(std::string_view expr, double ans, std::optional<Decimal> ansDec, AngleMode mode) {
+    if (isOnlyWhitespace(expr)) {
+        return {{EvalStatus::Empty, 0.0, {}, {}}, std::nullopt};
+    }
+
+    try {
+        const auto tokens = tokenize(expr);
+        Parser parser(tokens, ans, ansDec, mode);
+        const TermValue tv = parser.parse();
+        std::string fmt = tv.dec.has_value() ? formatDecimal(*tv.dec) : CalcEngine::formatNumber(tv.value);
+        return {{EvalStatus::Ok, tv.value, std::move(fmt), {}}, tv.dec};
+    } catch (const ParseError& e) {
+        return {
+            {e.incomplete ? EvalStatus::Incomplete : EvalStatus::Error, 0.0, {}, e.what()},
+            std::nullopt
+        };
+    }
+}
+
 } // namespace
 
 std::string CalcEngine::formatNumber(double value) {
@@ -725,51 +798,20 @@ std::string CalcEngine::ansFormatted() const {
 }
 
 EvalResult CalcEngine::preview(std::string_view expr) const {
-    if (isOnlyWhitespace(expr)) {
-        return {EvalStatus::Empty, 0.0, {}, {}};
-    }
-
-    try {
-        const auto tokens = tokenize(expr);
-        Parser parser(tokens, ans_, ansDec_, angleMode_);
-        const TermValue res = parser.parse();
-        std::string fmt = res.dec.has_value() ? formatDecimal(*res.dec) : formatNumber(res.value);
-        return {EvalStatus::Ok, res.value, std::move(fmt), {}};
-    } catch (const ParseError& e) {
-        return {
-            e.incomplete ? EvalStatus::Incomplete : EvalStatus::Error,
-            0.0,
-            {},
-            e.what()
-        };
-    }
+    return evaluateInternal(expr, ans_, ansDec_, angleMode_).res;
 }
 
 EvalResult CalcEngine::commit(std::string_view expr) {
-    if (isOnlyWhitespace(expr)) {
-        return {EvalStatus::Empty, 0.0, {}, {}};
-    }
-
-    try {
-        const auto tokens = tokenize(expr);
-        Parser parser(tokens, ans_, ansDec_, angleMode_);
-        const TermValue tv = parser.parse();
-        std::string fmt = tv.dec.has_value() ? formatDecimal(*tv.dec) : formatNumber(tv.value);
-        ans_ = tv.value;
-        ansDec_ = tv.dec;
-        history_.push_back({std::string(expr), tv.value, fmt});
+    RawEval raw = evaluateInternal(expr, ans_, ansDec_, angleMode_);
+    if (raw.res.ok()) {
+        ans_ = raw.res.value;
+        ansDec_ = raw.dec;
+        history_.push_back({std::string(expr), raw.res.value, raw.res.formatted});
         if (maxHistory_ > 0 && history_.size() > maxHistory_) {
             history_.erase(history_.begin());
         }
-        return {EvalStatus::Ok, tv.value, std::move(fmt), {}};
-    } catch (const ParseError& e) {
-        return {
-            e.incomplete ? EvalStatus::Incomplete : EvalStatus::Error,
-            0.0,
-            {},
-            e.what()
-        };
     }
+    return raw.res;
 }
 
 } // namespace calc

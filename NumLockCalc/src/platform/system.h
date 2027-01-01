@@ -5,8 +5,9 @@
 
 namespace sys {
 
-constexpr UINT WM_APP_TOGGLE = WM_APP + 1;
-constexpr UINT WM_APP_TRAY   = WM_APP + 2;
+constexpr UINT WM_APP_TOGGLE         = WM_APP + 1;
+constexpr UINT WM_APP_TRAY           = WM_APP + 2;
+constexpr UINT WM_APP_ENSURE_NUMLOCK = WM_APP + 3;
 
 std::string  WideToUtf8(const std::wstring& s);
 std::wstring Utf8ToWide(const std::string& s);
@@ -31,10 +32,13 @@ const wchar_t* GetHotkeyLabel(int mode);
 bool InstallNumLockHook(HWND targetWnd);
 void UninstallNumLockHook();
 void SetHotkeyMode(int mode);
+void EnsureNumLockOn();
+bool IsNumLockOn();
+std::wstring ReadTextFromClipboard(HWND owner);
 
 // Показ/скрытие поверх всех окон с сохранением и возвратом фокуса
-void ToggleWindowWithFocus(HWND mainWnd, HWND focusWnd, bool pinned = true);
-void HideAndRestoreFocus(HWND mainWnd);
+void ToggleWindowWithFocus(HWND mainWnd, HWND focusWnd, bool pinned = true, bool keepNumLockOn = true);
+void HideAndRestoreFocus(HWND mainWnd, bool keepNumLockOn = true);
 void SaveForegroundIfExternal(HWND mainWnd);
 void PositionOnActiveMonitor(HWND mainWnd, int w, int h, int savedX, int savedY, bool pinned = true);
 
@@ -51,6 +55,7 @@ struct Settings {
     bool showHistory   = true;
     bool copyOnEnter   = false;
     bool copyWithComma = false;
+    bool keepNumLockOn = true;
     bool pinned        = true;
     int  posX          = CW_USEDEFAULT;
     int  posY          = CW_USEDEFAULT;

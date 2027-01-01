@@ -77,10 +77,8 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(g_hook, nCode, wParam, lParam);
 }
 
-void ForceForeground(HWND hwnd, bool pinned) {
+void ForceForeground(HWND hwnd, HWND focusWnd, bool pinned) {
     HWND fg = GetForegroundWindow();
-    if (fg == hwnd) return;
-
     const DWORD fgThread  = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
     const DWORD curThread = GetCurrentThreadId();
 
@@ -89,9 +87,18 @@ void ForceForeground(HWND hwnd, bool pinned) {
         attached = AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
     }
 
+    ShowWindow(hwnd, SW_SHOW);
     SetWindowPos(hwnd, pinned ? HWND_TOPMOST : HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() != hwnd) {
+        SwitchToThisWindow(hwnd, TRUE);
+        SetForegroundWindow(hwnd);
+    }
+    SetActiveWindow(hwnd);
+    if (focusWnd) {
+        SetFocus(focusWnd);
+    }
 
     if (attached) {
         AttachThreadInput(curThread, fgThread, FALSE);
@@ -112,7 +119,8 @@ bool IsDirectoryWritable(const std::filesystem::path& dir) {
 std::string WideToUtf8(const std::wstring& s) {
     if (s.empty()) return {};
     const int size = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
-    std::string out(size, '\0');
+    if (size <= 0) return {};
+    std::string out(static_cast<size_t>(size), '\0');
     WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), size, nullptr, nullptr);
     return out;
 }
@@ -120,14 +128,15 @@ std::string WideToUtf8(const std::wstring& s) {
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
     const int size = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring out(size, L'\0');
+    if (size <= 0) return {};
+    std::wstring out(static_cast<size_t>(size), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), size);
     return out;
 }
 
 std::wstring GetExePath() {
     std::wstring buf(MAX_PATH, L'\0');
-    while (true) {
+    while (buf.size() <= 32768) {
         const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
         if (len == 0) return {};
         if (len < buf.size() - 1) {
@@ -136,6 +145,7 @@ std::wstring GetExePath() {
         }
         buf.resize(buf.size() * 2);
     }
+    return {};
 }
 
 std::wstring GetConfigPath() {
@@ -149,7 +159,8 @@ std::wstring GetConfigPath() {
     }
 
     wchar_t appData[MAX_PATH]{};
-    if (GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) > 0) {
+    const DWORD envLen = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (envLen > 0 && envLen < MAX_PATH) {
         std::filesystem::path dir = std::filesystem::path(appData) / L"NumLockCalc";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -186,17 +197,35 @@ bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
         return false;
     }
 
+    bool ok = false;
     void* ptr = GlobalLock(hMem);
     if (ptr) {
         memcpy(ptr, text.c_str(), bytes);
         GlobalUnlock(hMem);
-        SetClipboardData(CF_UNICODETEXT, hMem);
+        if (SetClipboardData(CF_UNICODETEXT, hMem) != nullptr) {
+            ok = true;
+        } else {
+            GlobalFree(hMem);
+        }
     } else {
         GlobalFree(hMem);
     }
 
     CloseClipboard();
-    return true;
+    return ok;
+}
+
+std::wstring ReadTextFromClipboard(HWND owner) {
+    if (!OpenClipboard(owner)) return {};
+    std::wstring result;
+    if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* ptr = static_cast<const wchar_t*>(GlobalLock(hData))) {
+            result = ptr;
+            GlobalUnlock(hData);
+        }
+    }
+    CloseClipboard();
+    return result;
 }
 
 const wchar_t* GetHotkeyLabel(int mode) {
@@ -229,29 +258,82 @@ void UninstallNumLockHook() {
     }
 }
 
-void SaveForegroundIfExternal(HWND mainWnd) {
+bool IsNumLockOn() {
+    // Synchronize toggle state with the active foreground thread when possible
     HWND fg = GetForegroundWindow();
-    if (fg && fg != mainWnd) {
-        g_prevForeground = fg;
+    const DWORD fgThread  = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD curThread = GetCurrentThreadId();
+    bool attached = false;
+    if (fgThread != 0 && fgThread != curThread) {
+        attached = AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+    }
+    const bool on = (GetKeyState(VK_NUMLOCK) & 0x0001) != 0;
+    if (attached) {
+        AttachThreadInput(curThread, fgThread, FALSE);
+    }
+    return on;
+}
+
+void EnsureNumLockOn() {
+    static ULONGLONG s_lastToggleMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - s_lastToggleMs < 350) {
+        return; // Prevent double-toggling before Windows processes queued SendInput
+    }
+    if (!IsNumLockOn()) {
+        s_lastToggleMs = now;
+        INPUT inputs[2]{};
+        inputs[0].type       = INPUT_KEYBOARD;
+        inputs[0].ki.wVk     = VK_NUMLOCK;
+        inputs[0].ki.wScan   = 0x45;
+        inputs[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+
+        inputs[1].type       = INPUT_KEYBOARD;
+        inputs[1].ki.wVk     = VK_NUMLOCK;
+        inputs[1].ki.wScan   = 0x45;
+        inputs[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+
+        SendInput(2, inputs, sizeof(INPUT));
     }
 }
 
-void HideAndRestoreFocus(HWND mainWnd) {
+void SaveForegroundIfExternal(HWND mainWnd) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == mainWnd) return;
+
+    wchar_t cls[64]{};
+    if (GetClassNameW(fg, cls, static_cast<int>(std::size(cls))) > 0) {
+        if (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+            wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            wcscmp(cls, L"NotifyIconOverflowWindow") == 0) {
+            return;
+        }
+    }
+    g_prevForeground = fg;
+}
+
+void HideAndRestoreFocus(HWND mainWnd, bool keepNumLockOn) {
+    (void)keepNumLockOn; // Never toggle NumLock from a hiding/unfocused state; avoid stale state flips
     ShowWindow(mainWnd, SW_HIDE);
     if (g_prevForeground && IsWindow(g_prevForeground)) {
         SetForegroundWindow(g_prevForeground);
     }
 }
 
-void ToggleWindowWithFocus(HWND mainWnd, HWND focusWnd, bool pinned) {
-    if (IsWindowVisible(mainWnd)) {
-        HideAndRestoreFocus(mainWnd);
+void ToggleWindowWithFocus(HWND mainWnd, HWND focusWnd, bool pinned, bool keepNumLockOn) {
+    if (IsWindowVisible(mainWnd) && GetForegroundWindow() == mainWnd) {
+        HideAndRestoreFocus(mainWnd, keepNumLockOn);
     } else {
         SaveForegroundIfExternal(mainWnd);
-        ShowWindow(mainWnd, SW_SHOW);
-        ForceForeground(mainWnd, pinned);
-        SetFocus(focusWnd);
-        SendMessageW(focusWnd, EM_SETSEL, 0, -1);
+        ForceForeground(mainWnd, focusWnd, pinned);
+        if (focusWnd) {
+            SetFocus(focusWnd);
+            SendMessageW(focusWnd, EM_SETSEL, 0, -1);
+        }
+        if (keepNumLockOn) {
+            // Post asynchronously so GetKeyState reflects the newly-activated foreground queue
+            PostMessageW(mainWnd, WM_APP_ENSURE_NUMLOCK, 0, 0);
+        }
     }
 }
 
@@ -311,13 +393,15 @@ bool SetAutoStartEnabled(bool enable) {
 Settings LoadSettings() {
     Settings s;
     const auto path = GetConfigPath();
-    s.viewMode      = GetPrivateProfileIntW(L"General", L"ViewMode",      2, path.c_str());
-    s.angleMode     = GetPrivateProfileIntW(L"General", L"AngleMode",     0, path.c_str());
-    s.themeMode     = GetPrivateProfileIntW(L"General", L"ThemeMode",     0, path.c_str());
-    s.hotkeyMode    = GetPrivateProfileIntW(L"General", L"HotkeyMode",    0, path.c_str());
+    auto clampInt = [](int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); };
+    s.viewMode      = clampInt(GetPrivateProfileIntW(L"General", L"ViewMode",   2, path.c_str()), 0, 2);
+    s.angleMode     = clampInt(GetPrivateProfileIntW(L"General", L"AngleMode",  0, path.c_str()), 0, 2);
+    s.themeMode     = clampInt(GetPrivateProfileIntW(L"General", L"ThemeMode",  0, path.c_str()), 0, 2);
+    s.hotkeyMode    = clampInt(GetPrivateProfileIntW(L"General", L"HotkeyMode", 0, path.c_str()), 0, 4);
     s.showHistory   = GetPrivateProfileIntW(L"General", L"ShowHistory",   1, path.c_str()) != 0;
     s.copyOnEnter   = GetPrivateProfileIntW(L"General", L"CopyOnEnter",   0, path.c_str()) != 0;
     s.copyWithComma = GetPrivateProfileIntW(L"General", L"CopyWithComma", 0, path.c_str()) != 0;
+    s.keepNumLockOn = GetPrivateProfileIntW(L"General", L"KeepNumLockOn", 1, path.c_str()) != 0;
     s.pinned        = GetPrivateProfileIntW(L"General", L"Pinned",        1, path.c_str()) != 0;
     s.posX          = static_cast<int>(GetPrivateProfileIntW(L"Window", L"X", CW_USEDEFAULT, path.c_str()));
     s.posY          = static_cast<int>(GetPrivateProfileIntW(L"Window", L"Y", CW_USEDEFAULT, path.c_str()));
@@ -333,6 +417,7 @@ void SaveSettings(const Settings& s) {
     WritePrivateProfileStringW(L"General", L"ShowHistory",   s.showHistory   ? L"1" : L"0",          path.c_str());
     WritePrivateProfileStringW(L"General", L"CopyOnEnter",   s.copyOnEnter   ? L"1" : L"0",          path.c_str());
     WritePrivateProfileStringW(L"General", L"CopyWithComma", s.copyWithComma ? L"1" : L"0",          path.c_str());
+    WritePrivateProfileStringW(L"General", L"KeepNumLockOn", s.keepNumLockOn ? L"1" : L"0",          path.c_str());
     WritePrivateProfileStringW(L"General", L"Pinned",        s.pinned        ? L"1" : L"0",          path.c_str());
     WritePrivateProfileStringW(L"Window",  L"X",             std::to_wstring(s.posX).c_str(),        path.c_str());
     WritePrivateProfileStringW(L"Window",  L"Y",             std::to_wstring(s.posY).c_str(),        path.c_str());
